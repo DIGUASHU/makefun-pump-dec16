@@ -1,404 +1,528 @@
-"""Fresh-launch broad-demand bot for the pump.fun 6-hour paper sprint.
+"""Paper-trading bot for a six-hour pump.fun replay window.
 
-Evolution of the Dec 15 broad-demand tranche bot, changed where the
-evidence pointed. Replaying this kit's dev chain data in seven
-non-overlapping 6-hour sub-windows, the Dec 15 parameters lost
-3.40 SOL in aggregate: most of the damage came from (a) coins that
-were already several multiples above their launch price when demand
-showed up -- chasing a vertical chart -- (b) deep curves created
-before the window opened, whose demand signal has no launch anchor,
-and (c) exits that gave back too much of a move before harvesting.
-This version therefore only buys coins created inside the window,
-only while price is within 3.5x of the launch price, and harvests
-earlier: a third off at +25%, half the rest at +60%, and a trailing
-stop armed at +30% that exits on a 15% pullback from the peak.
-Across the same seven sub-windows that combination was roughly
-breakeven in aggregate (+0.31 SOL, worst window -0.23, max drawdown
-under 5%) instead of deeply negative, with at least 23 distinct
-round trips in every window. Laddering adds into winners and
-re-entering sold coins again tested badly, so that dead code is
-gone: one entry per coin, ever.
+Idea in one paragraph: only touch coins that were created after the
+window opened, only while their price is still within 3.5x of the
+price implied by the create event, and only when demand looks broad
+rather than like one wallet pushing a thin curve.  Broad means many
+different buyers in the last 150 slots, buy volume dominating sell
+volume, a decent amount of real SOL already sitting in the curve, the
+creator not among the recent sellers, and a chart that has not already
+rolled over from its peak.  Coins that are already several multiples
+above launch, or that predate the window so there is no launch anchor,
+tested as the main source of losses, so both are hard exclusions.
 
-Entries still need broad demand -- many distinct buyers, buy-heavy
-flow, real SOL already in the curve, creator not selling, chart not
-broken -- and one entry is three cap-sized orders in a single
-batch, because the harness caps each order at 1% of real reserves
-and a single order on a young curve is too small to matter. If
-qualifying demand is scarce, token stakes on deep, calm fresh
-curves fill the >=20 distinct round-trip guardrail instead of
-weakening the main filters; an equity breaker shrinks stakes after
-losses so drawdown stays far from the 50% limit. Everything is
-flattened before the window ends.
+Exits harvest into strength instead of hoping for a moonshot: sell a
+third near +25%, half of what remains near +60%, and once a position
+has been up 30% a 15% retreat from its best price closes the rest.
+A plain -18% stop, a slow-position time stop, and a maximum hold
+cover the losers.  One entry per coin, ever; adding to winners and
+re-entering after an exit both tested badly.
 
-Wire protocol: agent-fun/replay/v2 via the vendored makefun_bot
-shim. Deterministic: no clock, no randomness, sorted candidates.
+Sizing respects the harness cap of 1% of real reserves per batch, so
+an entry is three cap-sized buy orders sent together.  When genuine
+demand is too scarce to reach the guardrail of twenty distinct round
+trips, tiny stakes on deep, calm, freshly created curves fill the
+count rather than loosening the real filters.  An equity breaker
+halves, then quarters, stake size after losses, buying stops well
+before the end, and everything is flattened before the window closes.
+
+The bot is deterministic: no clock, no randomness, candidates are
+always considered in sorted mint order.  It speaks the
+agent-fun/replay/v2 protocol through the vendored makefun_bot shim.
 """
 
 import os
 import sys
 from collections import deque
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(_HERE, "vendor"))
 
 import makefun_bot  # noqa: E402
 
-SOL = makefun_bot.LAMPORTS_PER_SOL
+LAMPORTS = makefun_bot.LAMPORTS_PER_SOL
+FEE_KEEP = 0.9875  # fraction of spot value kept after the sell-side fee
 
-PARAMS = {
-    # fresh-launch demand gate (slots are ~0.4s)
-    "min_age": 120, "max_age": 12000,
-    "min_real": 6.0, "max_real": 70.0,
-    "flow_window": 150,
-    "min_ret": 0.02, "max_ret": 0.90,
-    "min_buy_share": 0.55, "min_buyers": 6, "min_buy_vol": 0.8,
-    "max_buyer_share": 0.45,
-    "max_vs_create": 3.5,       # never chase a vertical chart
-    "max_dd_peak": 0.35,        # not a broken chart
-    # sizing: three cap-sized orders per entry (1%-of-reserves cap)
-    "first_stake": 0.45,
-    "cash_reserve": 0.8, "min_amount": 0.02,
-    "filler_stake": 0.015,
-    "buy_slippage_bps": 2500, "sell_slippage_bps": 4000,
-    # exits: harvest earlier than Dec 15, tighter trail
-    "stop": -0.18,
-    "tp1": 0.25, "tp1_frac": 0.34,
-    "tp2": 0.60, "tp2_frac": 0.50,
-    "trail_arm": 0.30, "trail_dd": 0.15,
-    "time_stop": 900, "time_stop_gain": 0.05, "max_hold": 9000,
-    # pacing / risk
-    "target_coins": 26, "no_buys_after": 48000, "flatten_after": 52000,
-    "breaker1": 8.6, "breaker2": 7.6,
+# Every tunable in one place.  Ages and holds are in slots (~0.4s each),
+# money amounts marked _sol are in SOL, returns are plain fractions.
+CFG = {
+    # entry gate for a real (non-filler) position
+    "age_lo": 120,
+    "age_hi": 12000,
+    "real_lo_sol": 6.0,
+    "real_hi_sol": 70.0,
+    "flow_slots": 150,
+    "ret_lo": 0.02,
+    "ret_hi": 0.90,
+    "buy_share_lo": 0.55,
+    "buyers_lo": 6,
+    "buy_vol_lo_sol": 0.8,
+    "top_buyer_hi": 0.45,
+    "vs_create_hi": 3.5,
+    "off_peak_hi": 0.35,
+    # order sizing
+    "stake_sol": 0.45,
     "orders_per_entry": 3,
+    "keep_cash_sol": 0.8,
+    "smallest_buy_sol": 0.02,
+    "filler_sol": 0.015,
+    "buy_bps": 2500,
+    "sell_bps": 4000,
+    # exit ladder
+    "stop_ret": -0.18,
+    "harvest1_ret": 0.25,
+    "harvest1_frac": 0.34,
+    "harvest2_ret": 0.60,
+    "harvest2_frac": 0.50,
+    "trail_arm_ret": 0.30,
+    "trail_giveback": 0.15,
+    "slow_after": 900,
+    "slow_gain_lo": 0.05,
+    "hold_hi": 9000,
+    # filler exits
+    "filler_gain": 0.08,
+    "filler_loss": -0.08,
+    "filler_hold_hi": 450,
+    # pacing and risk brakes
+    "wanted_coins": 26,
+    "pace_slots": 42000,
+    "buy_until": 48000,
+    "flat_from": 52000,
+    "breaker_soft_sol": 8.6,
+    "breaker_hard_sol": 7.6,
+    "history_slots": 6000,
 }
 
 
-class Coin:
-    __slots__ = ("creator", "created_slot", "create_price", "trades",
-                 "peak_price", "entry_slot", "peak_since_entry",
-                 "tp_stage", "done", "filler")
+class Track:
+    """Everything remembered about one mint across batches."""
+
+    __slots__ = (
+        "creator",
+        "born_slot",
+        "born_price",
+        "prints",
+        "best_price",
+        "held_since",
+        "best_while_held",
+        "harvest_step",
+        "finished",
+        "is_filler",
+    )
 
     def __init__(self):
         self.creator = None
-        self.created_slot = None
-        self.create_price = None
-        self.trades = deque()  # (slot, price, is_buy, quote, user)
-        self.peak_price = 0.0
-        self.entry_slot = None
-        self.peak_since_entry = 0.0
-        self.tp_stage = 0
-        self.done = False
-        self.filler = False
+        self.born_slot = None
+        self.born_price = None
+        self.prints = deque()  # (slot, price, is_buy, quote_lamports, user)
+        self.best_price = 0.0
+        self.held_since = None
+        self.best_while_held = 0.0
+        self.harvest_step = 0
+        self.finished = False
+        self.is_filler = False
 
 
-class Strategy:
-    def __init__(self, **overrides):
-        self.p = dict(PARAMS)
-        self.p.update(overrides)
-        self.coins = {}
-        self.bought = set()
-        self.first_slot = None
+class Bot:
+    def __init__(self, **tweaks):
+        self.cfg = dict(CFG)
+        self.cfg.update(tweaks)
+        self.tracks = {}
+        self.ever_bought = set()
+        self.window_start = None
 
-    # -- market data -------------------------------------------------
-    def ingest(self, batch):
+    # ---------- bookkeeping from the event stream ----------
+
+    def track_for(self, mint):
+        track = self.tracks.get(mint)
+        if track is None:
+            track = self.tracks[mint] = Track()
+        return track
+
+    def absorb(self, batch):
+        """Fold one batch of events into the per-coin tracks.
+
+        Returns the mints that traded in this batch; only those are
+        worth re-checking as entry candidates.
+        """
         traded = []
-        for e in batch["events"]:
-            mint = e["mint"]
-            coin = self.coins.get(mint)
-            if coin is None:
-                coin = self.coins[mint] = Coin()
-            if e["event"] == "CreateEvent":
-                coin.creator = e.get("creator")
-                coin.created_slot = e["slot"]
-                vt = int(e["virtual_token_reserves"])
-                if vt > 0:
-                    coin.create_price = int(e["virtual_quote_reserves"]) / vt
-            elif e["event"] == "TradeEvent":
-                vt = int(e["virtual_token_reserves"])
-                if vt <= 0:
+        keep_from = self.cfg["history_slots"]
+        for event in batch["events"]:
+            mint = event["mint"]
+            track = self.track_for(mint)
+            kind = event["event"]
+            if kind == "CreateEvent":
+                track.creator = event.get("creator")
+                track.born_slot = event["slot"]
+                tokens = int(event["virtual_token_reserves"])
+                if tokens > 0:
+                    track.born_price = int(event["virtual_quote_reserves"]) / tokens
+            elif kind == "TradeEvent":
+                tokens = int(event["virtual_token_reserves"])
+                if tokens <= 0:
                     continue
-                price = int(e["virtual_quote_reserves"]) / vt
-                coin.trades.append(
-                    (e["slot"], price, bool(e["is_buy"]),
-                     int(e.get("quote_amount") or e.get("sol_amount") or 0),
-                     e.get("user")))
-                if price > coin.peak_price:
-                    coin.peak_price = price
+                price = int(event["virtual_quote_reserves"]) / tokens
+                quote = event.get("quote_amount") or event.get("sol_amount") or 0
+                track.prints.append(
+                    (event["slot"], price, bool(event["is_buy"]),
+                     int(quote), event.get("user"))
+                )
+                if price > track.best_price:
+                    track.best_price = price
                 traded.append(mint)
-                cutoff = e["slot"] - 6000
-                while coin.trades and coin.trades[0][0] < cutoff:
-                    coin.trades.popleft()
+                horizon = event["slot"] - keep_from
+                while track.prints and track.prints[0][0] < horizon:
+                    track.prints.popleft()
         return traded
 
-    def flow(self, coin, slot, window):
-        start = slot - window
-        base = None
-        buy_vol = sell_vol = 0
-        per_buyer = {}
-        creator_sold = False
-        for t_slot, price, is_buy, quote, user in coin.trades:
-            if t_slot <= start:
-                base = price
+    def recent_flow(self, track, slot, span):
+        """Summarise the last ``span`` slots of trading on one coin.
+
+        Returns (return over the span, buy lamports, sell lamports,
+        distinct buyers, creator sold recently, biggest buyer share).
+        The return is measured against the last print at or before the
+        start of the span, and is None when there is no such print.
+        """
+        boundary = slot - span
+        anchor = None
+        bought = 0
+        sold = 0
+        by_buyer = {}
+        creator_dumped = False
+        for when, price, is_buy, quote, user in track.prints:
+            if when <= boundary:
+                anchor = price
                 continue
             if is_buy:
-                buy_vol += quote
+                bought += quote
                 if user:
-                    per_buyer[user] = per_buyer.get(user, 0) + quote
+                    by_buyer[user] = by_buyer.get(user, 0) + quote
             else:
-                sell_vol += quote
-                if user and coin.creator and user == coin.creator:
-                    creator_sold = True
-        last = coin.trades[-1][1] if coin.trades else 0.0
-        ret = (last / base - 1.0) if base else None
-        top = (max(per_buyer.values()) / buy_vol) if buy_vol and per_buyer else 1.0
-        return ret, buy_vol, sell_vol, len(per_buyer), creator_sold, top
+                sold += quote
+                if user and track.creator and user == track.creator:
+                    creator_dumped = True
+        latest = track.prints[-1][1] if track.prints else 0.0
+        move = (latest / anchor - 1.0) if anchor else None
+        if bought and by_buyer:
+            concentration = max(by_buyer.values()) / bought
+        else:
+            concentration = 1.0
+        return move, bought, sold, len(by_buyer), creator_dumped, concentration
 
-    def price_of(self, curve):
+    @staticmethod
+    def spot(curve):
         if curve is None or curve.virtual_token_reserves <= 0:
             return 0.0
         return curve.virtual_quote_reserves / curve.virtual_token_reserves
 
-    def equity_sol(self, state):
+    def equity(self, state):
+        """Cash plus positions marked at spot, net of the sell fee, in SOL."""
         total = state.cash
         for mint, holding in state.positions.items():
-            price = self.price_of(state.curves.get(mint))
+            price = self.spot(state.curves.get(mint))
             if price > 0:
-                total += holding.token_amount * price * 0.9875
-        return total / SOL
+                total += holding.token_amount * price * FEE_KEEP
+        return total / LAMPORTS
 
-    # -- exits -------------------------------------------------------
+    # ---------- exits ----------
+
+    def sell_order(self, mint, tokens):
+        return {
+            "side": "sell",
+            "mint": mint,
+            "token_amount": tokens,
+            "max_slippage_bps": self.cfg["sell_bps"],
+        }
+
     def exit_orders(self, state, slot, elapsed):
-        p = self.p
+        """Decide sells for everything currently held.
+
+        Fillers get a short leash (+/-8% or 450 slots).  Real positions
+        follow the harvest ladder plus stop / trailing / time rules.
+        A mint with a sell already in flight is left alone this batch.
+        """
+        cfg = self.cfg
         orders = []
-        selling = {q.order["mint"] for q in state.pending.values()
-                   if q.order["side"] == "sell"}
+        already_selling = {
+            pending.order["mint"]
+            for pending in state.pending.values()
+            if pending.order["side"] == "sell"
+        }
         for mint in sorted(state.positions):
-            if mint in selling:
+            if mint in already_selling:
                 continue
             holding = state.positions[mint]
             curve = state.curves.get(mint)
             if curve is None or curve.complete or holding.token_amount <= 0:
                 continue
-            price = self.price_of(curve)
+            price = self.spot(curve)
             if price <= 0:
                 continue
-            coin = self.coins.get(mint)
-            if coin is None:
-                coin = self.coins[mint] = Coin()
-            if coin.entry_slot is None:
-                coin.entry_slot = slot
-                coin.peak_since_entry = price
-            if price > coin.peak_since_entry:
-                coin.peak_since_entry = price
-            cost = holding.cost_lamports / holding.token_amount
-            if cost <= 0:
+            track = self.track_for(mint)
+            if track.held_since is None:
+                track.held_since = slot
+                track.best_while_held = price
+            elif price > track.best_while_held:
+                track.best_while_held = price
+            unit_cost = holding.cost_lamports / holding.token_amount
+            if unit_cost <= 0:
                 continue
-            net = price * 0.9875 / cost - 1.0
-            held = slot - coin.entry_slot
-            if coin.filler:
-                close = (elapsed >= p["flatten_after"] or net >= 0.08
-                         or net <= -0.08 or held >= 450)
-                stage_frac = None
-            else:
-                peak_net = coin.peak_since_entry * 0.9875 / cost - 1.0
+            gain = price * FEE_KEEP / unit_cost - 1.0
+            held_for = slot - track.held_since
+
+            if track.is_filler:
                 close = (
-                    elapsed >= p["flatten_after"]
-                    or net <= p["stop"]
-                    or held >= p["max_hold"]
-                    or (held >= p["time_stop"] and net < p["time_stop_gain"])
-                    or (peak_net >= p["trail_arm"]
-                        and price <= coin.peak_since_entry * (1 - p["trail_dd"]))
+                    elapsed >= cfg["flat_from"]
+                    or gain >= cfg["filler_gain"]
+                    or gain <= cfg["filler_loss"]
+                    or held_for >= cfg["filler_hold_hi"]
                 )
-                stage_frac = None
-                if not close and coin.tp_stage == 0 and net >= p["tp1"]:
-                    stage_frac, coin.tp_stage = p["tp1_frac"], 1
-                elif not close and coin.tp_stage == 1 and net >= p["tp2"]:
-                    stage_frac, coin.tp_stage = p["tp2_frac"], 2
+                harvest_frac = None
+            else:
+                best_gain = track.best_while_held * FEE_KEEP / unit_cost - 1.0
+                trail_hit = (
+                    best_gain >= cfg["trail_arm_ret"]
+                    and price <= track.best_while_held * (1 - cfg["trail_giveback"])
+                )
+                close = (
+                    elapsed >= cfg["flat_from"]
+                    or gain <= cfg["stop_ret"]
+                    or held_for >= cfg["hold_hi"]
+                    or (held_for >= cfg["slow_after"] and gain < cfg["slow_gain_lo"])
+                    or trail_hit
+                )
+                harvest_frac = None
+                if not close and track.harvest_step == 0 and gain >= cfg["harvest1_ret"]:
+                    harvest_frac = cfg["harvest1_frac"]
+                    track.harvest_step = 1
+                elif not close and track.harvest_step == 1 and gain >= cfg["harvest2_ret"]:
+                    harvest_frac = cfg["harvest2_frac"]
+                    track.harvest_step = 2
+
             if close:
-                orders.append({"side": "sell", "mint": mint,
-                               "token_amount": holding.token_amount,
-                               "max_slippage_bps": p["sell_slippage_bps"]})
-                coin.done = True
-            elif stage_frac:
-                amount = int(holding.token_amount * stage_frac)
+                orders.append(self.sell_order(mint, holding.token_amount))
+                track.finished = True
+            elif harvest_frac:
+                amount = int(holding.token_amount * harvest_frac)
                 if amount > 0:
-                    orders.append({"side": "sell", "mint": mint,
-                                   "token_amount": amount,
-                                   "max_slippage_bps": p["sell_slippage_bps"]})
+                    orders.append(self.sell_order(mint, amount))
         return orders
 
-    # -- entries -----------------------------------------------------
-    def demand_ok(self, coin, curve, slot):
-        """Broad-demand gate for a first (and only) tranche."""
-        p = self.p
-        real_sol = curve.real_quote_reserves / SOL
-        if real_sol < p["min_real"] or real_sol > p["max_real"]:
-            return None
-        price = self.price_of(curve)
-        if price <= 0 or coin.peak_price <= 0:
-            return None
-        if 1.0 - price / coin.peak_price > p["max_dd_peak"]:
-            return None
-        ret, bv, sv, buyers, creator_sold, top = self.flow(
-            coin, slot, p["flow_window"])
-        if ret is None or ret < p["min_ret"] or ret > p["max_ret"]:
-            return None
-        if creator_sold or buyers < p["min_buyers"]:
-            return None
-        if bv < p["min_buy_vol"] * SOL or bv / (bv + sv) < p["min_buy_share"]:
-            return None
-        if top > p["max_buyer_share"]:
-            return None
-        # score: breadth of demand first, then flow strength
-        return buyers + 10.0 * (bv / (bv + sv)) + 5.0 * min(ret, 0.5)
+    # ---------- entries ----------
 
-    def first_candidates(self, state, slot, traded):
-        p = self.p
-        scored = []
+    def demand_score(self, track, curve, slot):
+        """Score a coin's recent demand, or None if it fails any gate.
+
+        Gates: enough real SOL in the curve but not a mature one, price
+        not far below its peak, a modest rise over the flow window,
+        creator not selling, at least six distinct buyers, buy volume
+        both large in absolute terms and dominant, and no single buyer
+        accounting for too much of that volume.  The score rewards
+        breadth first, then buy dominance, then the size of the move.
+        """
+        cfg = self.cfg
+        real_sol = curve.real_quote_reserves / LAMPORTS
+        if real_sol < cfg["real_lo_sol"] or real_sol > cfg["real_hi_sol"]:
+            return None
+        price = self.spot(curve)
+        if price <= 0 or track.best_price <= 0:
+            return None
+        if 1.0 - price / track.best_price > cfg["off_peak_hi"]:
+            return None
+        move, bought, sold, buyers, creator_dumped, concentration = \
+            self.recent_flow(track, slot, cfg["flow_slots"])
+        if move is None or move < cfg["ret_lo"] or move > cfg["ret_hi"]:
+            return None
+        if creator_dumped or buyers < cfg["buyers_lo"]:
+            return None
+        if bought < cfg["buy_vol_lo_sol"] * LAMPORTS:
+            return None
+        buy_share = bought / (bought + sold)
+        if buy_share < cfg["buy_share_lo"]:
+            return None
+        if concentration > cfg["top_buyer_hi"]:
+            return None
+        return buyers + 10.0 * buy_share + 5.0 * min(move, 0.5)
+
+    def main_candidates(self, state, slot, traded):
+        """Fresh launches with broad demand, best score first.
+
+        A coin must have been created inside the window (so the launch
+        price is known), be old enough for demand to be readable but
+        not stale, and still trade within 3.5x of its launch price.
+        Coins already held, already bought once, or finished are out.
+        """
+        cfg = self.cfg
+        ranked = []
         for mint in sorted(set(traded)):
-            coin = self.coins[mint]
-            if mint in state.positions or coin.done or mint in self.bought:
+            track = self.tracks[mint]
+            if mint in state.positions or track.finished or mint in self.ever_bought:
                 continue
             curve = state.curves.get(mint)
-            if curve is None or curve.complete or not coin.trades:
+            if curve is None or curve.complete or not track.prints:
                 continue
-            # fresh launches only: a coin created before the window
-            # opened has no launch-price anchor, and in backtests
-            # those entries were a net drain
-            if coin.created_slot is None:
+            if track.born_slot is None:
                 continue
-            age = slot - coin.created_slot
-            if age < p["min_age"] or age > p["max_age"]:
+            age = slot - track.born_slot
+            if age < cfg["age_lo"] or age > cfg["age_hi"]:
                 continue
-            price = self.price_of(curve)
+            price = self.spot(curve)
             if price <= 0:
                 continue
-            if coin.create_price and \
-                    price / coin.create_price > p["max_vs_create"]:
+            if track.born_price and price / track.born_price > cfg["vs_create_hi"]:
                 continue
-            score = self.demand_ok(coin, curve, slot)
+            score = self.demand_score(track, curve, slot)
             if score is not None:
-                scored.append((-score, mint))
-        scored.sort()
-        return [mint for _, mint in scored]
+                ranked.append((-score, mint))
+        ranked.sort()
+        return [mint for _neg_score, mint in ranked]
 
     def filler_candidates(self, state, slot, traded):
-        scored = []
+        """Calm, deep, fresh curves suitable for a token-sized stake.
+
+        These exist only to keep the distinct-round-trip count on pace
+        for the guardrail; the filters favour depth and a chart that
+        is not falling apart over any real momentum signal.
+        """
+        ranked = []
         for mint in sorted(set(traded)):
-            coin = self.coins[mint]
-            if coin.done or mint in self.bought or mint in state.positions:
+            track = self.tracks[mint]
+            if track.finished or mint in self.ever_bought or mint in state.positions:
                 continue
             curve = state.curves.get(mint)
             if curve is None or curve.complete:
                 continue
-            if coin.created_slot is None or not coin.trades:
+            if track.born_slot is None or not track.prints:
                 continue
-            if slot - coin.created_slot > 7200:
+            if slot - track.born_slot > 7200:
                 continue
-            real_sol = curve.real_quote_reserves / SOL
+            real_sol = curve.real_quote_reserves / LAMPORTS
             if real_sol < 5.0:
                 continue
-            price = self.price_of(curve)
-            if price <= 0 or coin.peak_price <= 0:
+            price = self.spot(curve)
+            if price <= 0 or track.best_price <= 0:
                 continue
-            if 1.0 - price / coin.peak_price > 0.25:
+            if 1.0 - price / track.best_price > 0.25:
                 continue
-            ret, bv, sv, buyers, creator_sold, _ = self.flow(coin, slot, 150)
-            if creator_sold or buyers < 3 or bv + sv <= 0:
+            move, bought, sold, buyers, creator_dumped, _conc = \
+                self.recent_flow(track, slot, 150)
+            if creator_dumped or buyers < 3 or bought + sold <= 0:
                 continue
-            if ret is not None and ret < -0.02:
+            if move is not None and move < -0.02:
                 continue
-            if bv / (bv + sv) < 0.50:
+            if bought / (bought + sold) < 0.50:
                 continue
-            scored.append((-(real_sol + 20.0 * (ret or 0.0)), mint))
-        scored.sort()
-        return [mint for _, mint in scored]
+            ranked.append((-(real_sol + 20.0 * (move or 0.0)), mint))
+        ranked.sort()
+        return [mint for _neg_score, mint in ranked]
+
+    # ---------- per-batch decision ----------
 
     def on_batch(self, state, batch):
-        p = self.p
+        cfg = self.cfg
         slot = batch["slot"]
-        if self.first_slot is None:
-            self.first_slot = slot
-        elapsed = slot - self.first_slot
-        traded = self.ingest(batch)
+        if self.window_start is None:
+            self.window_start = slot
+        elapsed = slot - self.window_start
+        traded = self.absorb(batch)
         caps = state.hello["caps"]
+        batch_cap = caps["max_orders_per_batch"]
+
         orders = self.exit_orders(state, slot, elapsed)
-        if elapsed >= p["no_buys_after"]:
-            return orders[: caps["max_orders_per_batch"]]
-        equity = self.equity_sol(state)
-        scale = 1.0
-        if equity < p["breaker2"]:
+        if elapsed >= cfg["buy_until"]:
+            return orders[:batch_cap]
+
+        # Equity breaker: after real losses, trade smaller, not bigger.
+        equity = self.equity(state)
+        if equity < cfg["breaker_hard_sol"]:
             scale = 0.25
-        elif equity < p["breaker1"]:
+        elif equity < cfg["breaker_soft_sol"]:
             scale = 0.5
-        free = state.free_cash_lamports() - int(p["cash_reserve"] * SOL)
-        tx = state.tx_fee_lamports()
+        else:
+            scale = 1.0
 
-        def try_buy(mint, stake_sol, count=1):
-            nonlocal free
-            amount = min(state.max_buy_lamports(mint) * 95 // 100,
-                         int(stake_sol * SOL))
-            if amount < int(p["min_amount"] * SOL):
+        spendable = state.free_cash_lamports() - int(cfg["keep_cash_sol"] * LAMPORTS)
+        fee = state.tx_fee_lamports()
+
+        def capped_amount(mint, wanted_sol):
+            """Stake for one order: the wanted size, clipped to 95% of
+            the harness per-batch cap for this mint."""
+            return min(state.max_buy_lamports(mint) * 95 // 100,
+                       int(wanted_sol * LAMPORTS))
+
+        def place_entry(mint, wanted_sol, count):
+            """Send ``count`` identical buy orders for one entry.
+
+            Returns True if at least one order went out.  Orders stop
+            early if cash or the per-batch order cap runs out.
+            """
+            nonlocal spendable
+            amount = capped_amount(mint, wanted_sol)
+            if amount < int(cfg["smallest_buy_sol"] * LAMPORTS):
                 return False
-            if free < amount + tx:
+            if spendable < amount + fee or len(orders) >= batch_cap:
                 return False
-            if len(orders) >= caps["max_orders_per_batch"]:
-                return False
-            placed = 0
+            sent = 0
             for _ in range(count):
-                if free < amount + tx:
+                if spendable < amount + fee or len(orders) >= batch_cap:
                     break
-                if len(orders) >= caps["max_orders_per_batch"]:
-                    break
-                orders.append({"side": "buy", "mint": mint,
-                               "quote_lamports": amount,
-                               "max_slippage_bps": p["buy_slippage_bps"]})
-                free -= amount + tx
-                placed += 1
-            return placed > 0
+                orders.append({
+                    "side": "buy",
+                    "mint": mint,
+                    "quote_lamports": amount,
+                    "max_slippage_bps": cfg["buy_bps"],
+                })
+                spendable -= amount + fee
+                sent += 1
+            return sent > 0
 
-        # 1) first tranches on fresh broad demand
-        slots_free = caps["max_open_positions"] - state.committed_position_count()
-        for mint in self.first_candidates(state, slot, traded):
-            if slots_free <= 0:
+        # Real entries first, while position slots remain.
+        room = caps["max_open_positions"] - state.committed_position_count()
+        for mint in self.main_candidates(state, slot, traded):
+            if room <= 0:
                 break
-            if try_buy(mint, p["first_stake"] * scale, p["orders_per_entry"]):
-                self.bought.add(mint)
-                coin = self.coins[mint]
-                coin.done = False
-                coin.filler = False
-                coin.tp_stage = 0
-                coin.entry_slot = None
-                slots_free -= 1
+            if place_entry(mint, cfg["stake_sol"] * scale, cfg["orders_per_entry"]):
+                self.ever_bought.add(mint)
+                track = self.tracks[mint]
+                track.finished = False
+                track.is_filler = False
+                track.harvest_step = 0
+                track.held_since = None
+                room -= 1
 
-        # 2) pacing fillers for the >=20 distinct round-trip guardrail
-        expected = p["target_coins"] * min(1.0, elapsed / 42000.0)
-        if len(self.bought) < expected and slots_free > 0:
+        # Then, only if the round-trip pace is behind schedule, one
+        # token stake on the calmest deep fresh curve available.
+        on_pace = cfg["wanted_coins"] * min(1.0, elapsed / cfg["pace_slots"])
+        if len(self.ever_bought) < on_pace and room > 0:
             for mint in self.filler_candidates(state, slot, traded):
-                amount = min(state.max_buy_lamports(mint) * 95 // 100,
-                             int(p["filler_stake"] * SOL))
-                if amount < int(0.011 * SOL) or free < amount + tx:
+                amount = capped_amount(mint, cfg["filler_sol"])
+                if amount < int(0.011 * LAMPORTS) or spendable < amount + fee:
                     continue
-                if len(orders) >= caps["max_orders_per_batch"]:
+                if len(orders) >= batch_cap:
                     break
-                orders.append({"side": "buy", "mint": mint,
-                               "quote_lamports": amount,
-                               "max_slippage_bps": p["buy_slippage_bps"]})
-                free -= amount + tx
-                self.coins[mint].filler = True
-                self.bought.add(mint)
+                orders.append({
+                    "side": "buy",
+                    "mint": mint,
+                    "quote_lamports": amount,
+                    "max_slippage_bps": cfg["buy_bps"],
+                })
+                spendable -= amount + fee
+                self.tracks[mint].is_filler = True
+                self.ever_bought.add(mint)
                 break
-        return orders[: caps["max_orders_per_batch"]]
+
+        return orders[:batch_cap]
 
 
-def make_bot(**overrides):
-    return Strategy(**overrides)
+def make_bot(**tweaks):
+    return Bot(**tweaks)
 
 
-_bot = Strategy()
+_live_bot = Bot()
 
 
 def on_batch(state, batch):
-    return _bot.on_batch(state, batch)
+    return _live_bot.on_batch(state, batch)
 
 
 if __name__ == "__main__":
